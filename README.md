@@ -1,330 +1,170 @@
-Projeto: MBA Arquitetura Full Cycle - Observabilidade e DevOps/SRE
-Fase do projeto: Do sintoma ao post-mortem
+# Loja de pedidos: do sintoma ao post-mortem
 
-# Do sintoma ao post-mortem
+Desafio de Observabilidade e DevOps/SRE do MBA Arquitetura Full Cycle. Uma api e um worker em TypeScript, com a instrumentação completada (log ↔ trace, travessia da fila, métricas de negócio, dashboard, SLO e alerta), usados para investigar a queixa "fechamos o mês e faltou dinheiro". O resultado da investigação está em [reports/post-mortem.md](reports/post-mortem.md).
 
-Uma instrumentação inacabada, uma queixa do financeiro, e um documento no fim que explica o que aconteceu
+## Como rodar
 
-## Descrição
+Pré-requisitos: Docker, Docker Compose v2 e `curl`. Nada mais precisa estar instalado. As portas 8080, 8081, 3000, 5432, 6379, 9090, 9093, 9099, 16686, 4317 e 4318 precisam estar livres.
 
-Você vai receber uma aplicação em TypeScript com dois processos e uma instrumentação pela metade. Alguém do time começou a instrumentar meses atrás e parou justamente antes das partes que dão sentido ao resto.
-
-Seu trabalho tem três movimentos. **Terminar** o que foi começado: ligar o log ao trace, fazer o contexto atravessar a fila, consertar um erro de cardinalidade que já está plantado nas métricas, criar as métricas de negócio que faltam e montar o dashboard. **Definir** o que é qualidade de serviço aqui, transformando isso num SLO e derivando dele o alerta. E **usar** tudo isso para investigar a queixa que chegou do financeiro e fechar o incidente com um post-mortem.
-
-Este desafio cobre dois módulos do MBA: Observabilidade e DevOps e SRE.
-
-## Cenário
-
-Você entrou no time de plataforma de uma loja online. O sistema roda em produção, o Jaeger mostra spans, o log sai em JSON, o Prometheus está coletando. Parece que tem tudo.
-
-Aí o financeiro fechou o mês e faltou dinheiro. Alguém abriu o Grafana, não achou nada, e a resposta que circula pelo Slack é que deve ser problema do banco. Você foi contratado para acabar com o palpite.
-
-## Sobre o foco do desafio
-
-O foco é observabilidade e resposta a incidente, não desenvolvimento de produto e não performance. A aplicação vem pronta e funcional, e o seu trabalho é completar a instrumentação dela e configurar o que falta na stack.
-
-Você não deve corrigir o defeito da aplicação. Ele é o objeto de estudo: é o que a sua instrumentação precisa revelar. Corrigir faz o cenário de carga parar de reproduzir a queixa, e o alerta que deveria disparar não dispara mais.
-
-## Sobre pesquisar fora do que foi ensinado
-
-O curso ensinou observabilidade em Java, com Actuator, Micrometer e o bridge do OpenTelemetry. Este desafio é em TypeScript, e isso é deliberado: observabilidade é especificação, não framework. Span continua sendo span, propagação continua sendo W3C Trace Context, e cardinalidade alta continua derrubando Prometheus em qualquer stack. O que muda é o nome do pacote e a sintaxe, e descobrir esses equivalentes na documentação é parte do trabalho, tanto que o README tem uma tabela de equivalências como entregável. Você não precisa saber TypeScript de antemão: a aplicação vem funcionando e você completa código que já existe.
-
-Do lado de SRE, o post-mortem que você vai escrever no fim segue o template do módulo de DevOps e SRE, disponível em https://github.com/devfullcycle/MBA-fundamentos-devops-sre. Vale abrir antes de começar, porque saber quais perguntas o documento faz muda o que você presta atenção durante a investigação.
-
-## Repositório base
-
-https://github.com/devfullcycle/mba-arch-desafio-observabilidade
-
-Faça o fork e trabalhe nele. A entrega final fica na branch `main` do seu fork.
-
-Pré-requisitos: Docker, Docker Compose v2 e `curl`. Nada além disso precisa estar instalado na sua máquina.
-
-```
+```sh
+git clone https://github.com/dldantas/full_cycle_mba-arch-desafio-observabilidade.git
+cd full_cycle_mba-arch-desafio-observabilidade
 cp .env.example .env
-docker compose up -d
-curl -s localhost:8080/health
+docker compose up -d --build
+curl -s localhost:8080/health      # {"status":"ok"}
+curl -s localhost:8081/health      # {"status":"ok"}
 ```
 
-Isso sobe a `api`, o `worker`, o Postgres, o Redis e a stack de observabilidade inteira, já parcialmente configurada.
+A primeira subida constrói a imagem e roda o seed do Postgres. A api e o worker ficam saudáveis em cerca de 20 s.
 
-A pasta `src/` é montada como volume nos dois processos, então o container roda o código que está no seu disco e você não precisa reconstruir a imagem para testar uma mudança de código. Em compensação, o processo não recarrega sozinho: depois de editar qualquer arquivo em `src/`, rode `docker compose restart api worker`. Vale o mesmo para `git checkout`, `git stash` e `git pull`, que mudam o código do disco sem mexer no que já está rodando. A exceção é o `package.json`: as dependências ficam dentro da imagem, então acrescentar uma biblioteca exige `docker compose up -d --build`.
+| O quê | Onde |
+| ----- | ---- |
+| api | http://localhost:8080 (`/produtos`, `/produtos/:id`, `POST /pedidos`, `/pedidos/:id`, `/health`, `/metrics`) |
+| worker | http://localhost:8081 (`/health`, `/metrics`) |
+| Jaeger | http://localhost:16686 |
+| Prometheus | http://localhost:9090 (alvos em `/targets`, regras em `/rules`, alertas em `/alerts`) |
+| Grafana | http://localhost:3000, usuário e senha vêm de `GRAFANA_ADMIN_USER`/`GRAFANA_ADMIN_PASSWORD` no `.env`. O dashboard **Pedidos** já vem provisionado em `/d/pedidos` |
+| Alertmanager | http://localhost:9093 |
+| Receptor de alertas | http://localhost:9099 (o que chega aparece em `docker compose logs receptor-alertas`) |
 
-## Contexto
+### Roteiro de verificação
 
-### A aplicação
+```sh
+# Métricas de negócio existem em zero antes de qualquer tráfego
+curl -s localhost:8080/metrics | grep -E '^(pedidos_|cobrancas_)'
+curl -s localhost:8081/metrics | grep -E '^(pedidos_|cobrancas_)'
 
-Um único projeto TypeScript, dois processos com o mesmo código-fonte e entrypoints diferentes, um Postgres e um Redis.
+# Um pedido vira um trace único (api + worker); pegue o trace_id da linha de log
+curl -s -XPOST localhost:8080/pedidos -H 'content-type: application/json' \
+  -d '{"cliente_id":"cli-0001","itens":[{"produto_id":1,"quantidade":2}]}'
+docker compose logs api | tail -3
+docker compose logs api worker | grep <trace_id>   # linhas da api e do worker
+# e no Jaeger: http://localhost:16686/trace/<trace_id> mostra pedido.criar -> pedido.processar
 
-`api` na porta 8080, com quatro rotas de negócio:
+# Cenário normal: 3 minutos sem nenhum alerta
+docker compose restart receptor-alertas
+docker compose run --rm -d carga normal
+# ... aguarde 3 min ...
+docker compose logs receptor-alertas               # só "receptor de alertas ouvindo..."
 
-- `GET /produtos` lista produtos e `GET /produtos/:id` devolve um produto, ou 404
-- `POST /pedidos` recebe `{cliente_id, itens: [{produto_id, quantidade}]}`, grava o pedido como `pendente`, publica na fila `pedidos` do Redis e devolve 202 com `{pedido_id, status}`
-- `GET /pedidos/:id` devolve o pedido, ou 404
+# Cenário com a queixa: FalhaEmCobrancas chega ao receptor (na reprodução, 2 min 19 s)
+docker stop $(docker ps -q --filter name=carga-run)
+docker compose run --rm -d carga cenario-a
+docker compose logs -f receptor-alertas            # ... alerta=FalhaEmCobrancas status=firing
+docker compose logs worker | grep '"level":"error"' | tail -3
 
-Além delas, `GET /health` e `GET /metrics`.
-
-`worker` na porta 8081, que expõe apenas `/health` e `/metrics`. Consome a fila `pedidos`, chama o processador de pagamento simulado e atualiza o pedido para `confirmado` ou `recusado`. O processador é uma função local, sem chamada externa, e o resultado depende do cliente: ele pode aprovar, recusar ou falhar.
-
-O Postgres sobe com produtos e com alguns pedidos antigos já carregados. Use `GET /produtos` para obter identificadores válidos.
-
-### O que já está instrumentado
-
-Este é o ponto de partida. Confira cada item com os próprios olhos antes de começar, porque o desafio inteiro parte daqui.
-
-- **Tracing automático funcionando.** O SDK do OpenTelemetry já sobe nos dois processos, com auto instrumentação de HTTP e de banco, exportando por OTLP para o Jaeger com amostragem em 100%. Uma requisição já vira trace com spans de rota e de consulta
-- **Log em JSON.** Os dois processos já escrevem uma linha JSON por evento no stdout, com os campos `timestamp`, `level`, `service` e `msg`. Não existe nenhum campo que ligue a linha a um trace
-- **Rota `/metrics` com `prom-client`.** Já existem as métricas padrão do processo e um histograma de latência HTTP chamado `http_request_duration_seconds`. Não existe nenhuma métrica de negócio
-- **Prometheus coletando.** Os dois processos já aparecem como `UP` em `http://localhost:9090/targets`, e o `prometheus.yml` já declara de onde ler as regras de alerta. A pasta de regras é que está vazia
-- **Grafana com datasources e um dashboard começado.** Prometheus e Jaeger já provisionados por arquivo, e existe um dashboard provisionado com um painel só, para você não precisar descobrir o formato do JSON do zero
-- **Alertmanager ligado ao receptor.** A rota e o receiver já apontam para o `receptor-alertas`, com o agrupamento já ajustado para o disparo ser rápido. Não existe nenhuma regra de alerta
-
-### O que não está
-
-Nada liga o log ao trace, e não existe nenhum span de negócio. O contexto não atravessa a fila, então o que a `api` faz e o que o `worker` faz aparecem hoje como dois traces separados, sem relação entre si. Não existe métrica de negócio, nem SLO declarado, nem regra de alerta, e o dashboard tem um painel só.
-
-Além disso, tem um problema plantado na instrumentação de métricas que já existe, que o requisito 3 trata.
-
-## A queixa
-
-**"Fechamos o mês e faltou dinheiro."** O financeiro cruzou os pedidos que aparecem como confirmados para o cliente com o que efetivamente entrou, e encontrou pedidos confirmados que nunca foram cobrados. Reproduz com `cenario-a`.
-
-Pista: do lado de fora está tudo 2xx, o cliente recebe sucesso e o pedido aparece confirmado. Monitoramento de caixa preta não enxerga isso, e é por isso que o Grafana não mostrou nada. A resposta está no que o código sabe e hoje não conta a ninguém.
-
-## Ferramentas do ambiente
-
-### O gerador de carga
-
-```
-docker compose run --rm carga normal
-docker compose run --rm carga cenario-a
+# Parar a carga e derrubar tudo (o -v apaga os volumes; ao subir de novo, tudo volta provisionado)
+docker stop $(docker ps -q --filter name=carga-run)
+docker compose down -v
 ```
 
-Cada cenário roda até você interromper com Ctrl+C. Para deixar rodando em segundo plano, a flag vem antes do nome do serviço, como em `docker compose run --rm -d carga normal`, e para parar o que ficou rodando assim use `docker stop $(docker ps -q --filter name=carga-run)`. O `normal` é o tráfego saudável, com aprovações e recusas legítimas, e a queixa não se manifesta nele: é contra ele que você calibra o alerta. O `cenario-a` reproduz a queixa, e leva menos de um minuto para isso acontecer.
+Depois de editar algo em `src/`, rode `docker compose restart api worker`. O código é montado como volume, mas o processo não recarrega sozinho.
 
-### O receptor de alertas
+## Equivalências com o curso
 
-`http://localhost:9099`, um serviço mínimo que recebe webhook do Alertmanager e registra no stdout tudo que chega. É a sua prova de que o alerta disparou.
+| Pilar | No curso (Java / Spring) | Aqui (TypeScript / Node) |
+| ----- | ------------------------ | ------------------------ |
+| Métricas | Micrometer (`MeterRegistry`, `Counter`, `Timer`) exposto pelo Spring Boot Actuator em `/actuator/prometheus`, coletado pelo Prometheus | `prom-client`: `Registry` + `collectDefaultMetrics`, `Histogram` (`http_request_duration_seconds`, middleware Express em [src/api/metricas-http.ts](src/api/metricas-http.ts)) e `Counter` (métricas de negócio em [src/telemetria/metricas.ts](src/telemetria/metricas.ts)), expostos em `/metrics` e coletados por pull |
+| Tracing | Micrometer Tracing com o bridge do OpenTelemetry (`micrometer-tracing-bridge-otel`) e exportador OTLP; spans manuais com `Observation`/`@Observed` ou `Tracer` | OpenTelemetry JS: `NodeSDK` (`@opentelemetry/sdk-node`) com `auto-instrumentations-node` (http, express, pg, ioredis) e `OTLPTraceExporter` HTTP direto para o Jaeger; spans manuais `pedido.criar` e `pedido.processar` com `tracer.startActiveSpan`, `span.setAttribute`, `span.recordException` e `span.setStatus({code: ERROR})` (`@opentelemetry/api`, [src/telemetria/rastreio.ts](src/telemetria/rastreio.ts)) |
+| Logs estruturados | SLF4J/Logback com encoder JSON (`logstash-logback-encoder`); `traceId`/`spanId` entram pelo MDC, que o Micrometer Tracing preenche | Logger próprio ([src/telemetria/log.ts](src/telemetria/log.ts)) que escreve uma linha JSON no stdout e lê `trace.getActiveSpan().spanContext()` a cada linha, o papel que o MDC faz em Java. `trace_id`/`span_id` estão sempre presentes (vazios sem span ativo); `pedido_id` vem explícito ou de uma chave do `Context` do OTel (`createContextKey`), o equivalente a um valor de MDC com escopo |
+| Propagação de contexto | W3C Trace Context (`traceparent`) propagado automaticamente pelas instrumentações de `RestTemplate`/`WebClient` e de mensageria (Spring Kafka/Rabbit com observação ligada, que injetam no header da mensagem) | W3C Trace Context pelo propagador padrão do `NodeSDK`. No HTTP é automático. Na fila Redis é manual: `propagation.inject(context.active(), carrier)` ao publicar ([src/fila/fila.ts](src/fila/fila.ts)), com o carrier viajando no campo `contexto_trace` da mensagem, e `propagation.extract(ROOT_CONTEXT, carrier)` ao consumir ([src/worker/index.ts](src/worker/index.ts)), passado como contexto pai do `pedido.processar` |
 
-## Requisitos
+## Decisões técnicas
 
-### 1. Correlacionar log com trace
+### O erro de cardinalidade
 
-Por quê. Log e trace hoje são duas ilhas: você tem o trace de uma operação e não acha as linhas de log dela, e tem a linha de um erro e não acha o trace onde ele aconteceu. Essa ponte é a espinha da observabilidade.
+O histograma `http_request_duration_seconds` usava `requisicao.path` como label `route`, ou seja, o caminho concreto (`/produtos/42`, `/pedidos/1234`), em vez do template. **Isso derrubaria um Prometheus em produção porque cada id distinto vira uma série nova (vezes 10 buckets, mais `_sum` e `_count`, vezes métodos e status), e como ids de pedido crescem sem limite, o número de séries ativas cresce com o tráfego até esgotar a memória do Prometheus e tornar as consultas inviáveis.** A correção usa o template da rota que o Express casou (`req.baseUrl + req.route.path`, por exemplo `/produtos/:id`). Requisições que não casam com rota nenhuma, como 404 de URL arbitrária, vão para o valor fixo `rota_desconhecida`, porque usar o caminho ali reabriria o mesmo buraco para quem fizesse varredura de URLs.
 
-Tarefa. Acrescente a toda linha de log dos dois processos os campos `trace_id` e `span_id`, com esses nomes exatos, preenchidos a partir do span ativo no momento em que a linha é escrita. Linhas relacionadas a um pedido carregam também `pedido_id`.
+A mesma regra vale para as métricas de negócio: nenhuma tem `pedido_id`, `cliente_id` ou valor como label. Esses dados vão no span e no log, onde custam pouco e permitem achar o caso individual.
 
-Os dois campos existem em toda linha, sempre. Quando não houver span ativo, como na subida do processo, eles vão vazios. Campo que aparece e some conforme o contexto quebra qualquer filtro automático em cima do log.
+### Métricas de negócio
 
-O identificador tem que ser o mesmo que aparece no Jaeger. Identificador próprio, gerado pela aplicação e desconectado do trace, não atende.
+As três nascem em zero na subida, inclusive cada valor de `resultado`, porque são incrementadas com `inc(0)` na carga do módulo. Assim o `rate()` e o alerta funcionam desde o primeiro scrape.
 
-### 2. Tracing manual e travessia da fila
+| Métrica | Onde incrementa | Pergunta que responde |
+| ------- | --------------- | --------------------- |
+| `pedidos_criados_total` (counter) | api, depois de gravar e publicar o pedido | Quantos pedidos a loja está aceitando? É a demanda, e o denominador de qualquer conversão |
+| `pedidos_confirmados_total` (counter) | worker, quando o pedido é gravado como `confirmado` | Quantos pedidos foram prometidos ao cliente como pagos? É o que o negócio vai entregar |
+| `cobrancas_processadas_total{resultado}` (counter; `aprovada`, `recusada`, `falha`) | worker, no resultado de `processarPagamento` | O dinheiro está entrando? `aprovada` é dinheiro, `recusada` é recusa legítima do meio de pagamento, `falha` é o processador sem resposta válida. Comparada com `pedidos_confirmados_total`, revela confirmado sem cobrança: em operação correta, `confirmados == aprovadas` |
 
-Por quê. A auto instrumentação entrega os limites técnicos, que são rota e consulta, e não entrega os limites de negócio. E ela não atravessa fila, então hoje não existe forma de olhar um pedido confirmado e ver o que aconteceu na cobrança dele.
+Todas existem nos dois processos, porque o registro é compartilhado. Cada processo só incrementa as suas, e as consultas usam `sum()`.
 
-Tarefa. Duas coisas.
+### Dashboard Pedidos (4 painéis)
 
-- Crie dois spans manuais, com estes nomes exatos: `pedido.criar` no `POST /pedidos` e `pedido.processar` no consumo da mensagem pelo worker. Ambos com atributos úteis para diagnóstico, incluindo o identificador do pedido
-- Faça o contexto de trace atravessar a fila, injetando na publicação e extraindo no consumo, de modo que um `POST /pedidos` e o processamento dele formem um único trace com um único `trace_id`
+Arquivo [grafana/provisioning/dashboards/pedidos.json](grafana/provisioning/dashboards/pedidos.json), provisionado na subida. O painel de exemplo de tráfego por rota foi removido: volume sozinho não responde nenhuma das três perguntas.
 
-Além disso, toda exceção capturada pelo código passa a ser registrada no span, com o status do span indo para erro, e a produzir uma linha de log de nível `error` com o motivo. O fluxo da aplicação continua exatamente o mesmo: você só passa a contar o que acontece.
+| Painel | Pergunta que responde |
+| ------ | --------------------- |
+| **Erro: % de cobranças com falha (limiar do alerta 7,2%) e % de respostas HTTP 5xx** | O sistema está com erro? Mostra o erro que o cliente não vê (falha de cobrança, o complemento do SLI, com a linha do limiar de `FalhaEmCobrancas`) ao lado do erro que o cliente vê (5xx) |
+| **Lentidão: latência p95 das requisições HTTP por rota** | O sistema está lento? Mostra o `histogram_quantile(0.95, ...)` por template de rota, sem `/metrics` e `/health` |
+| **Dinheiro: pedidos confirmados x cobranças aprovadas por minuto (a diferença é pedido confirmado sem cobrança)** | O dinheiro está entrando? As duas linhas deveriam coincidir, e a terceira (em vermelho) é o vazamento. Foi este painel que levantou a pergunta da investigação |
+| **Dinheiro: cobranças por resultado por minuto (aprovada, recusada, falha)** | O dinheiro está entrando? Mostra a composição do fluxo de cobrança e separa recusa legítima de falha do processador |
 
-Um detalhe do Express que atrapalha exatamente aqui: a versão 4 não captura exceção de handler `async`, então hoje um erro dentro do `POST /pedidos` não chega ao middleware de erro e derruba o processo da `api`. Se você envolver o handler em `try/catch` para registrar a exceção no span, **relance o erro** no fim do `catch`. Capturar a exceção e responder 500 onde antes o processo caía é mudar comportamento, e o que se pede aqui é instrumentar sem mudar.
+### Instrumentação de exceções
 
-### 3. Métricas
+Todo `catch` do código passa a registrar a exceção no span (`recordException` + status `ERROR`) e a escrever uma linha `level=error` com o motivo. Nenhum fluxo mudou:
 
-Por quê. O histograma que já existe comete o erro de cardinalidade mais clássico que existe, e o custo dele não aparece em teste: aparece em produção, semanas depois, quando o Prometheus começa a consumir memória sem explicação. E métrica de infraestrutura sozinha não conta a história do negócio: o sistema pode estar com 100% de disponibilidade e sangrando dinheiro.
+- o handler `POST /pedidos` relança o erro, como pede o Express 4;
+- o `catch` de `decidirStatusDoPedido` continua engolindo a exceção e devolvendo `confirmado`, porque o defeito é o objeto de estudo e não foi corrigido. Ele agora também conta `resultado="falha"`, marca o span e loga o motivo com `pedido_id`, `cliente_id` e `valor_total`;
+- as tentativas de conexão ao banco na subida passaram de `warn` para `error`, com o motivo.
 
-Tarefa. Três coisas.
+## SLO e alerta
 
-- Encontre o erro de cardinalidade na instrumentação de métricas existente, corrija, e explique no README em uma frase por que aquilo derrubaria um Prometheus em produção
-- Crie três métricas de negócio, com estes nomes e tipos exatos: `pedidos_criados_total` e `pedidos_confirmados_total`, contadores, e `cobrancas_processadas_total`, contador com o label `resultado`, que assume os valores `aprovada`, `recusada` e `falha`
-- Inicialize os três contadores em zero na subida, incluindo cada valor do label `resultado`. Série que só nasce no primeiro evento some do gráfico enquanto está tudo bem e quebra o alerta que dependia dela
+### SLI
 
-A proibição de cardinalidade vale para métrica. Em span e em log o identificador é bem-vindo e necessário, porque lá ele custa barato e é o que permite achar o caso individual.
+**Proporção das cobranças processadas pelo worker que receberam uma resposta válida do processador de pagamento (aprovada ou recusada), sobre todas as cobranças tentadas.** Recusa conta como evento bom: o sistema funcionou e o meio de pagamento disse não. Falha conta como evento ruim: o sistema não sabe se o dinheiro entrou.
 
-### 4. Dashboard
-
-Por quê. Dashboard construído na mão dentro do Grafana morre com o container: não é versionado, não é revisado, ninguém sabe quem mudou o quê. E dashboard eficaz não é o que mostra tudo, é o que cabe numa tela e responde as perguntas que alguém vai fazer às três da manhã.
-
-Tarefa. Complete o dashboard `Pedidos`, que já vem provisionado em `grafana/provisioning/dashboards/pedidos.json` e hoje tem um painel só. No fim ele tem no máximo quatro painéis e responde estas três perguntas:
-
-- o sistema está com erro?
-- o sistema está lento?
-- o dinheiro está entrando?
-
-Quais painéis usar para responder é decisão sua, e o teto de quatro é parte do exercício. Todo painel com título que diz o que ele mostra, e o README diz qual das três perguntas cada painel responde.
-
-O painel que já vem no arquivo é exemplo de formato, não peça obrigatória: mantenha, retitule ou apague, como preferir. O que conta no fim é que todo painel que sobrar responda uma das três perguntas e que o seu README diga qual.
-
-### 5. SLO e alerta
-
-Por quê. Limiar escolhido no olho é chute com aparência de rigor, e é assim que nasce o alerta que ninguém respeita. SLO inverte a ordem: primeiro você declara quanta falha o serviço pode ter sem que ninguém precise ser acordado, e o limiar do alerta vira consequência aritmética disso, não opinião.
-
-Tarefa. Declare o objetivo de serviço e derive o alerta dele.
-
-- Defina o **SLI**: a medida de saúde do processamento de cobrança, em uma frase, acompanhada da expressão PromQL que a calcula a partir das suas métricas
-- Defina o **SLO**: o alvo numérico para esse SLI, com a janela de tempo a que ele se refere, e o error budget que esse alvo implica
-- Escreva no Prometheus uma regra chamada exatamente `FalhaEmCobrancas`, cujo limiar **saia do SLO**, com a conta explicada no README. Regra com número redondo escolhido no olho não atende, ainda que dispare na hora certa
-- `for` entre 30s e 1m, inclusive nos extremos. É um limite do desafio, para o disparo ser observável durante a correção
-- O Alertmanager agrupa alertas e espera um intervalo antes de disparar o webhook. O starter já vem com esse intervalo curto, então some ao seu `for` mais alguns segundos e saiba que isso existe antes de achar que a sua regra está quebrada
-- A janela do seu `rate()` também entra no tempo de detecção, e esse é o detalhe que mais confunde. O alerta compara uma proporção, então, se o `cenario-a` sobe logo depois do `normal`, a janela ainda está cheia de sucesso e a proporção precisa primeiro diluir o que estava limpo para só então cruzar o limiar. Quanto mais tráfego saudável cabe na sua janela, e quanto mais alto o seu limiar, mais isso demora. Reiniciar `api` e `worker` não adianta: o Prometheus compensa o reset do contador e o histórico continua contando dentro da janela. Isso não é defeito da sua regra, e o critério de aceite já dá margem para isso. Só não meça o tempo de disparo no primeiro minuto e conclua que nada funciona
-- Comportamento exigido: a regra não dispara no cenário `normal` e dispara no `cenario-a`
-
-Não existe SLO certo neste desafio. Existe SLO justificado: o que vale é a coerência entre o número que você escolheu, o que ele significa para o negócio e o limiar que sai dele.
-
-### 6. Post-mortem
-
-Por quê. Instrumentação existe para responder pergunta, e num time de verdade a resposta vira um documento que outras pessoas leem: o que aconteceu, quanto custou, como foi descoberto e o que muda para não repetir. Sem isso, o incidente é resolvido e esquecido, e volta em três meses com outra roupa.
-
-Tarefa. Investigue a queixa usando a sua instrumentação e escreva `reports/post-mortem.md`, numa versão enxuta do template do módulo de DevOps e SRE, com exatamente estas oito seções, com estes títulos:
-
-- `## Resumo`: o que aconteceu, em duas ou três frases, para quem só vai ler isto
-- `## Impacto`: no período que você reproduziu, quantos pedidos foram afetados e qual o valor envolvido, dizendo de onde saiu cada número. Repare que a sua métrica responde uma dessas perguntas e não responde a outra
-- `## Detecção`: como o problema foi descoberto hoje, quanto tempo o seu alerta leva para detectar o mesmo problema, medido na sua reprodução, e o que essa diferença significa
-- `## Causa raiz`: o arquivo e a função onde o defeito mora, com o trecho de código colado
-- `## Evidências`: um `trace_id` real observado no Jaeger, a query PromQL usada e o comando de busca no log usado, cada um com o resultado que você obteve
-- `## Lições aprendidas`: as três perguntas do template, que são o que correu bem, o que correu mal e onde tivemos sorte
-- `## Itens de ação`: tabela com no mínimo três ações, cada uma com o tipo, sendo evitar ou mitigar, e a prioridade. A correção definitiva do defeito é uma delas, descrita e não executada
-- `## Timeline`: a sequência do que aconteceu e do que você fez, reconstruída a partir da evidência
-
-Um aviso sobre a contagem de pedidos afetados: o `increase()` do Prometheus extrapola a janela e devolve estimativa, não contagem exata, então é normal que ele divirja em alguns pedidos do que você contar no log ou no banco. Isso não é erro seu. Diga de onde veio cada número e, se as fontes divergirem, diga isso também: post-mortem que declara a origem e a precisão de cada número vale mais do que um que apresenta estimativa como se fosse contagem.
-
-Escreva sem procurar culpado. Post-mortem que aponta pessoa não gera aprendizado, gera silêncio no próximo incidente.
-
-### 7. README
-
-Por quê. A entrega é lida por alguém que nunca viu o seu repositório e que vai executar exatamente o que estiver escrito. Se o roteiro não funcionar do zero, a entrega não existe.
-
-Tarefa. Substitua o `README.md` do projeto base por um com estas quatro seções, com estes títulos:
-
-- `## Como rodar`: do clone à stack no ar
-- `## Equivalências com o curso`: tabela com quatro linhas, uma para métricas, uma para tracing, uma para logs estruturados e uma para propagação de contexto, dizendo o que o curso usou em Java e o que você usou em TypeScript
-- `## Decisões técnicas`: a explicação do erro de cardinalidade, o que cada métrica de negócio responde, e qual das três perguntas cada painel do dashboard responde
-- `## SLO e alerta`: o SLI com a expressão que o calcula, o SLO com a janela, o error budget que ele implica, e a conta que leva do SLO ao limiar da regra
-
-## Restrições (não negociáveis)
-
-- Você completa a instrumentação. Não altera comportamento funcional e não muda o contrato das rotas existentes
-- Escrever dentro de um bloco que hoje não registra nada é instrumentação, não correção, e é esperado que você faça isso
-- Não altere a pasta `carga/` nem a pasta `receptor-alertas/`
-- Nenhum componente da stack pode ser substituído por serviço de terceiros, porque a entrega roda inteira na máquina do avaliador
-- Dashboard entra por arquivo versionado. Você pode montar o painel pela interface do Grafana para experimentar, mas o que conta é o JSON versionado, e o ambiente subindo do zero tem que trazer tudo pronto sem nenhum clique
-- Nenhuma credencial nova em arquivo versionado. O que precisar de valor vem do `.env`
-
-## Fora de escopo
-
-- Corrigir o defeito da aplicação
-- Agregação centralizada de log. O log fica em JSON no stdout e a correlação se prova por linha de comando
-- OpenTelemetry Collector e Pushgateway. A exportação é direta e a coleta é por pull
-- Exporters de infraestrutura. O foco é a instrumentação da aplicação
-- Instrumentar o `receptor-alertas` ou o gerador de carga
-- Integração com Slack, e-mail ou qualquer canal externo. O `receptor-alertas` é o destino
-- Pipeline de CI, publicação de imagem e infraestrutura como código. Nada de GitHub Actions aqui
-
-## Critérios de Aceite
-
-Todos os critérios são eliminatórios: qualquer item não atendido reprova a entrega. Cada um traz o comando ou a tela que dá o check, a partir de um clone limpo do seu fork, com a stack no ar e com o cenário de carga que o próprio critério indicar.
-
-Logs
-
-☐ Toda linha de log dos dois processos é JSON e traz `timestamp`, `level`, `service`, `msg`, `trace_id` e `span_id`, mesmo quando os dois últimos estão vazios. Confira com `docker compose logs api | tail -20` e `docker compose logs worker | tail -20`
-☐ Linhas relacionadas a um pedido trazem `pedido_id`
-☐ Rodando `cenario-a`, aparecem linhas de nível `error` com o motivo da falha
-
-Tracing
-
-☐ Um `POST /pedidos` aparece no Jaeger como um trace único que contém spans da `api` e do `worker`
-☐ Esse mesmo trace contém os spans `pedido.criar` e `pedido.processar`
-☐ Rodando `cenario-a`, existe no Jaeger ao menos um trace com span marcado como erro
-☐ O `trace_id` de um trace do Jaeger, buscado com `docker compose logs api worker`, devolve linhas dos dois processos
-
-Métricas
-
-☐ Nenhuma série de `http_request_duration_seconds` usa caminho concreto no lugar do template. `/produtos/:id` está correto, `/produtos/42` reprova
-☐ Nenhuma série usa identificador de pedido ou de cliente como label
-☐ As saídas de `/metrics` dos dois processos, somadas, contêm `pedidos_criados_total`, `pedidos_confirmados_total` e `cobrancas_processadas_total`, esta última com o label `resultado` nos valores `aprovada`, `recusada` e `falha`
-☐ Os três contadores existem já na subida, antes de qualquer tráfego
-
-Dashboard
-
-☐ Existe exatamente um dashboard provisionado por arquivo JSON versionado, e ele abre no Grafana logo após a subida, sem nenhum clique de configuração
-☐ Tem no máximo quatro painéis, nenhum com título vazio ou igual a `Panel Title`
-☐ O README diz, para cada painel, qual das três perguntas do requisito 4 ele responde
-
-SLO e alerta
-
-☐ O README declara o SLI com a expressão PromQL que o calcula, o SLO com alvo e janela, o error budget que ele implica, e a conta que leva do SLO ao limiar da regra
-☐ `http://localhost:9090/rules` exibe `FalhaEmCobrancas`, carregada sem erro e com `for` entre 30s e 1m
-☐ Com o cenário `normal` rodando por 3 minutos após `docker compose restart receptor-alertas`, nenhum alerta aparece em `docker compose logs receptor-alertas`
-☐ Rodando `cenario-a`, `FalhaEmCobrancas` aparece no log do `receptor-alertas` em até 5 minutos. A margem é bem maior que o `for` de propósito: quando o `cenario-a` sobe logo depois do `normal`, a proporção ainda precisa diluir o tráfego saudável que está na janela do `rate()` antes de cruzar o limiar, e quanto mais alto o seu limiar, mais isso demora
-
-Post-mortem
-
-☐ Existe `reports/post-mortem.md` com as oito seções exigidas, com os títulos exatos
-☐ `## Impacto` quantifica pedidos afetados e valor envolvido, dizendo a origem de cada número
-☐ `## Detecção` diz como o problema foi descoberto, quanto tempo o alerta leva para detectá-lo e o que a diferença significa
-☐ `## Causa raiz` cita o arquivo e a função onde o defeito mora, e ambos coincidem com o gabarito de correção
-☐ `## Evidências` traz um `trace_id`, uma query PromQL e um comando de busca no log, cada um com o resultado obtido
-☐ `## Itens de ação` é uma tabela com no mínimo três ações, cada uma com tipo e prioridade
-
-README
-
-☐ O `README.md` tem as quatro seções exigidas, com os títulos exatos, e a tabela de equivalências está preenchida com o que foi usado de fato no código
-
-Integridade
-
-☐ `git diff` contra o repositório base não mostra alteração em `carga/` nem em `receptor-alertas/`
-☐ `git diff -w` contra o repositório base em `src/` mostra apenas linhas de instrumentação, sem alteração no fluxo da aplicação. A opção `-w` existe porque envolver um bloco em um span reindenta o código sem mudar nada
-
-## Estrutura obrigatória do entregável
-
-```
-.
-├── README.md                     (substituído por você)
-├── compose.yaml
-├── .env.example
-├── src/
-│   ├── api/                      você completa a instrumentação
-│   ├── worker/                   você completa a instrumentação
-│   ├── telemetria/               bootstrap do OTel, logger e métricas
-│   └── ...
-├── carga/                        (não alterar)
-├── receptor-alertas/             (não alterar)
-├── prometheus/
-│   ├── prometheus.yml            já configurado, inclusive de onde ler as regras
-│   └── regras/                   (você preenche)
-├── alertmanager/
-│   └── alertmanager.yml          já configurado
-├── grafana/
-│   └── provisioning/
-│       ├── datasources/          já configurado
-│       └── dashboards/
-│           └── pedidos.json      um painel pronto, você completa
-└── reports/
-    └── post-mortem.md            esqueleto pronto, você preenche
+```promql
+sum(rate(cobrancas_processadas_total{resultado!="falha"}[5m]))
+/
+sum(rate(cobrancas_processadas_total[5m]))
 ```
 
-## Entrega
+A regra de gravação `sli:cobrancas_sem_falha:razao_rate5m`, em [prometheus/regras/slo-cobrancas.yml](prometheus/regras/slo-cobrancas.yml), calcula essa expressão.
 
-- Link do fork público no GitHub, com tudo consolidado na branch `main`
-- README com as quatro seções obrigatórias, verificado do zero
-- O post-mortem em `reports/`
-- A base é obrigatória. Entregas que reescrevem a aplicação, trocam a stack ou corrigem o defeito não serão aceitas
+### SLO
 
-## Ordem de execução sugerida
+**99,5% das cobranças sem falha, numa janela móvel de 30 dias.**
 
-**1.** Suba o ambiente e explore o que já existe antes de escrever qualquer linha. Faça um pedido, abra o trace no Jaeger, leia uma linha de log, olhe a saída de `/metrics` e os alvos no Prometheus. Metade do desafio é entender onde a instrumentação atual para.
+Por que 99,5% e não mais: o processador de pagamento é uma dependência fora do nosso controle, e gateways costumam prometer entre 99,5% e 99,9%. Prometer mais do que a dependência entrega é prometer o que não se cumpre. Por que não menos: cada falha é um pedido em que o negócio não sabe se recebeu (hoje, um pedido entregue de graça), com tíquete médio observado de cerca de R$ 1.000. Abaixo de 99,5% o custo deixa de ser ruído operacional e vira perda que o financeiro enxerga no fechamento.
 
-**2.** Comece pela correlação de log com trace. É a peça mais barata e a que mais muda o seu dia dali em diante: sem ela, você vai depurar o resto no escuro. Só considere pronto quando conseguir pegar um `trace_id` no Jaeger e achar as linhas dos dois processos por aquele identificador.
+### Error budget
 
-**3.** Ataque as métricas: conserte a cardinalidade primeiro, porque ela suja tudo que vem depois, e só então crie as de negócio. Feito isso, suba os dois cenários e passe alguns minutos só olhando os números subirem. Métrica de negócio serve para levantar pergunta, e é bem provável que você saia daqui com uma.
+1 − 0,995 = **0,5% das cobranças em 30 dias**. Em tempo, equivale a 0,005 × 43.200 min = **216 minutos (3 h 36 min) de falha total por mês**. Em volume, no ritmo do tráfego `normal` (cerca de 2 cobranças/s, ~5,2 milhões em 30 dias), equivale a ~26 mil cobranças com falha por mês.
 
-**4.** Faça os spans manuais e depois a travessia da fila. Este é o ponto mais difícil do desafio. O contexto de trace não é mágica do framework, é dado que precisa viajar junto com a mensagem, e o OpenTelemetry tem uma API própria de propagação para isso. Se ao consumir a mensagem você começar um trace novo em vez de continuar o que existia, o sintoma é claro: dois traces curtos no Jaeger em vez de um completo. E preste atenção em qual contexto você usa como base ao extrair, porque usar o contexto ativo do worker em vez de um contexto raiz é o erro que faz o span nascer no lugar errado.
+### Do SLO ao limiar da regra
 
-**5.** Monte o dashboard por arquivo. Derrube tudo com `docker compose down -v`, suba de novo e confirme que os painéis voltaram sozinhos.
+O alerta não pergunta "a taxa de erro está alta?". Ele pergunta "estamos queimando o error budget rápido demais?". A taxa de queima (*burn rate*) é a taxa de erro observada dividida pela taxa que o SLO permite (0,5%). Burn rate 1 gasta o budget em exatamente 30 dias.
 
-**6.** Declare o SLI e o SLO antes de escrever a regra. A ordem importa: quem escreve a regra primeiro acaba inventando um SLO que justifica o número que já tinha escolhido. Depois prove os dois comportamentos, silêncio no `normal` e disparo no `cenario-a`.
+Para acordar alguém, usamos o critério do SRE Workbook (Google): paginar quando **2% do budget de 30 dias é consumido em 1 hora**.
 
-**7.** Investigue e escreva o post-mortem. Abra o esqueleto do documento antes de começar a investigar, porque as perguntas dele dizem que evidência você precisa guardar pelo caminho. Reconstruir evidência depois é mais caro do que salvar na hora, e resista ao impulso de procurar a resposta lendo o código: se ela vier do código e não da telemetria, você não provou nada, só confirmou um palpite, que é o que a empresa já fazia antes de você chegar.
+```
+burn rate = (fração do budget consumida) × (janela do SLO) / (tempo de consumo)
+          = 0,02 × 720 h / 1 h
+          = 14,4
 
-**8.** Percorra os critérios de aceite item a item, do zero, seguindo só o seu README, antes do push final.
+limiar    = burn rate × error budget
+          = 14,4 × (1 − 0,995)
+          = 14,4 × 0,005
+          = 0,072   →   alerta se mais de 7,2% das cobranças falharem
+```
+
+Nesse ritmo o budget do mês inteiro acabaria em 30 dias / 14,4 ≈ 50 horas. É um problema que não pode esperar o expediente seguinte.
+
+A regra, em [prometheus/regras/slo-cobrancas.yml](prometheus/regras/slo-cobrancas.yml), escreve a conta literalmente, para o número não virar constante mágica:
+
+```yaml
+- alert: FalhaEmCobrancas
+  expr: |
+    (
+      sum(rate(cobrancas_processadas_total{resultado="falha"}[5m]))
+      /
+      sum(rate(cobrancas_processadas_total[5m]))
+    ) > 14.4 * (1 - 0.995)
+  for: 1m
+```
+
+- **Janela de `rate()` de 5m.** É a janela curta que o Workbook associa ao burn rate 14,4. O Workbook recomenda combiná-la com uma longa de 1h (`AND`). Não fizemos isso aqui porque, depois de muito tráfego limpo, a janela de 1h levaria cerca de 11 min para diluir (0,40 × t / 60 min = 0,072 → t ≈ 11 min), acima dos 5 min do critério de aceite. A evolução para multi-window está nos itens de ação do post-mortem.
+- **`for: 1m`.** Exige que a queima persista por quatro avaliações seguidas (intervalo de 15 s) antes de paginar, e fica dentro do limite de 30 s a 1 min do desafio.
+- **Tempo de detecção esperado.** No `cenario-a`, cerca de 40% das cobranças falham. Depois de um período limpo, a razão na janela cresce como 0,40 × t / 300 s e cruza 0,072 em ~54 s. Somando o `for` (60 s), o `group_wait` do Alertmanager (10 s) e a defasagem de coleta e avaliação (até ~30 s), dá entre 2 e 2,5 min. **Medido: 2 min 19 s** do início do `cenario-a` à chegada do webhook no receptor.
+- **Silêncio no normal.** No tráfego `normal` a proporção de falha é 0 (as recusas legítimas são evento bom), então a regra não dispara. Sem tráfego, a divisão dá vazio e a regra também não dispara.

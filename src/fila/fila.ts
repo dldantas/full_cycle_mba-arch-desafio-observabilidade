@@ -1,6 +1,9 @@
+import { context, propagation } from '@opentelemetry/api';
 import Redis from 'ioredis';
 
 export const NOME_DA_FILA = 'pedidos';
+
+export const CAMPO_DO_CONTEXTO = 'contexto_trace';
 
 export type MensagemPedido = {
   pedido_id: number;
@@ -18,7 +21,15 @@ export async function publicarPedido(
   redis: Redis,
   mensagem: MensagemPedido
 ): Promise<void> {
-  await redis.lpush(NOME_DA_FILA, JSON.stringify(mensagem));
+  // Injeta o contexto de trace (W3C traceparent/tracestate) junto da mensagem,
+  // para o worker continuar o mesmo trace ao consumir.
+  const contextoDoTrace: Record<string, string> = {};
+  propagation.inject(context.active(), contextoDoTrace);
+
+  await redis.lpush(
+    NOME_DA_FILA,
+    JSON.stringify({ ...mensagem, [CAMPO_DO_CONTEXTO]: contextoDoTrace })
+  );
 }
 
 export async function consumirPedido(

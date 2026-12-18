@@ -1,0 +1,35 @@
+# SLO de cobranca (detalhes e conta no README, secao "SLO e alerta")
+#
+# SLI: proporcao de cobrancas processadas sem falha do processador de pagamento
+#      (aprovada ou recusada contam como boas; falha conta como ruim).
+# SLO: 99,5% das cobrancas sem falha numa janela movel de 30 dias.
+# Error budget: 1 - 0,995 = 0,5% das cobrancas.
+# Limiar: burn rate 14,4 (consome 2% do budget de 30 dias em 1 hora)
+#         -> 14,4 x 0,005 = 0,072 (7,2% de falha).
+groups:
+  - name: slo-cobrancas
+    rules:
+      - record: sli:cobrancas_sem_falha:razao_rate5m
+        expr: |
+          sum(rate(cobrancas_processadas_total{resultado!="falha"}[5m]))
+          /
+          sum(rate(cobrancas_processadas_total[5m]))
+
+      - alert: FalhaEmCobrancas
+        expr: |
+          (
+            sum(rate(cobrancas_processadas_total{resultado="falha"}[5m]))
+            /
+            sum(rate(cobrancas_processadas_total[5m]))
+          ) > 14.4 * (1 - 0.995)
+        for: 1m
+        labels:
+          severity: page
+          slo: cobrancas-sem-falha
+        annotations:
+          summary: "Cobrancas falhando acima do que o SLO de 99,5% permite"
+          description: >-
+            {{ $value | humanizePercentage }} das cobrancas dos ultimos 5 minutos falharam,
+            acima do limiar de 7,2% (burn rate 14,4 sobre o error budget de 0,5%).
+            Pedidos dessas cobrancas podem estar confirmados sem pagamento: confira
+            os logs de nivel error do worker e os spans pedido.processar com erro no Jaeger.

@@ -18,8 +18,14 @@ export function medirRequisicoes(
   const encerrarMedicao = duracaoDasRequisicoes.startTimer();
 
   resposta.on('finish', () => {
+    // Label com o template da rota (/produtos/:id), nunca o caminho concreto
+    // (/produtos/42). Requisicao que nao casou com rota nenhuma vira um valor fixo.
+    const rota = requisicao.route?.path
+      ? requisicao.baseUrl + requisicao.route.path
+      : 'rota_desconhecida';
+
     encerrarMedicao({
-      route: requisicao.path,
+      route: rota,
       method: requisicao.method,
       status: String(resposta.statusCode),
     });
